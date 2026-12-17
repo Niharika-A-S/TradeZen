@@ -124,6 +124,17 @@ export default function Header({
               <Brain className="w-3.5 h-3.5 text-[#34D399]" />
               <span>Scenario Simulation</span>
             </button>
+            <button
+              onClick={() => onSelectMainTab('options')}
+              className={`px-3 py-1.5 text-xs font-semibold rounded-md flex items-center gap-1.5 transition-all ${
+                activeMainTab === 'options'
+                  ? 'bg-[#1E3A5F] text-[#60A5FA] shadow-sm border border-[#3B82F6]/30'
+                  : 'text-[#9CA3AF] hover:text-[#D1D5DB] hover:bg-[#11161F]'
+              }`}
+            >
+              <Sliders className="w-3.5 h-3.5 text-[#FBBF24]" />
+              <span>Options</span>
+            </button>
           </div>
         )}
 

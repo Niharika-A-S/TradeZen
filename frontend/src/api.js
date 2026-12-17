@@ -89,14 +89,28 @@ export const api = {
   },
 
   // Paper Trading
-  getAccount: (userId = 1) => request(`/paper/account?user_id=${userId}`),
-  getPositions: (userId = 1, openOnly = true) =>
-    request(`/paper/positions?user_id=${userId}&open_only=${openOnly}`),
-  getTrades: (userId = 1, symbol = null) => {
-    const url = symbol
-      ? `/paper/trades?user_id=${userId}&symbol=${encodeURIComponent(symbol)}`
-      : `/paper/trades?user_id=${userId}`;
+  getPnl: (userId) => {
+    const url = userId ? `/paper/pnl?user_id=${userId}` : '/paper/pnl';
     return request(url);
+  },
+  getAccount: (userId) => {
+    const url = userId ? `/paper/account?user_id=${userId}` : '/paper/account';
+    return request(url);
+  },
+  getPositions: (userId, openOnly = true) => {
+    const params = new URLSearchParams({ open_only: openOnly.toString() });
+    if (userId) params.set('user_id', userId.toString());
+    return request(`/paper/positions?${params.toString()}`);
+  },
+  getTrades: (userId, symbol = null, sessionOnly = true) => {
+    const params = new URLSearchParams({ session_only: sessionOnly.toString() });
+    if (userId) params.set('user_id', userId.toString());
+    if (symbol) params.set('symbol', symbol);
+    return request(`/paper/trades?${params.toString()}`);
+  },
+  resetAccount: (userId) => {
+    const url = userId ? `/paper/reset?user_id=${userId}` : '/paper/reset';
+    return request(url, { method: 'POST' });
   },
   preCheckOrder: (orderPayload) => request('/paper/orders/pre-check', {
     method: 'POST',
@@ -112,6 +126,37 @@ export const api = {
   squareOff: (userId = 1) => request(`/paper/square-off?user_id=${userId}`, {
     method: 'POST',
   }),
+
+  // Options (Underlying-agnostic, Version 1 - Live Mode)
+  getOptionUnderlyings: () => request('/options/underlyings'),
+  getOptionExpiries: (underlying = 'reliance') =>
+    request(`/options/${encodeURIComponent(underlying.toLowerCase())}/expiries`),
+  getOptionChain: (underlying = 'reliance', expiry = null) =>
+    request(
+      expiry
+        ? `/options/${encodeURIComponent(underlying.toLowerCase())}/chain?expiry=${encodeURIComponent(expiry)}`
+        : `/options/${encodeURIComponent(underlying.toLowerCase())}/chain`
+    ),
+  getOptionCandles: (underlying = 'reliance', instrumentKey, interval = '1') =>
+    request(
+      `/options/${encodeURIComponent(underlying.toLowerCase())}/candles?instrument_key=${encodeURIComponent(instrumentKey)}&interval=${encodeURIComponent(interval)}`
+    ),
+  getOptionQuotes: (underlying = 'reliance', keys = []) =>
+    request(
+      `/options/${encodeURIComponent(underlying.toLowerCase())}/quotes?keys=${encodeURIComponent(keys.join(','))}`
+    ),
+
+  // Backward-compatible Reliance aliases
+  getRelianceExpiries: () => request('/options/reliance/expiries'),
+  getRelianceChain: (expiry) => request(
+    expiry ? `/options/reliance/chain?expiry=${encodeURIComponent(expiry)}` : '/options/reliance/chain'
+  ),
+  getRelianceOptionCandles: (instrumentKey, interval = '1') => request(
+    `/options/reliance/candles?instrument_key=${encodeURIComponent(instrumentKey)}&interval=${encodeURIComponent(interval)}`
+  ),
+  getRelianceOptionQuotes: (keys = []) => request(
+    `/options/reliance/quotes?keys=${encodeURIComponent(keys.join(','))}`
+  ),
 
   // Behavioral Rules & ML Coaching (Paper Trading)
   getRules: (userId = 1) => request(`/rules/${userId}`),

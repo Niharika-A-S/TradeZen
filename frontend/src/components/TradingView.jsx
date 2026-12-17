@@ -140,7 +140,8 @@ export default function TradingView({
       const order = await api.placeOrder(payload);
       setShowWarningModal(false);
       setPreCheckWarnings(null);
-      setSubmitSuccess(`Order #${order.order_id || order.id} placed: ${order.side} ${order.quantity} ${order.symbol} @ ₹${(order.average_fill_price || order.execution_price || activePrice).toFixed(2)}`);
+      const fillObj = order.order || order;
+      setSubmitSuccess(`Order #${fillObj.order_id || fillObj.id} placed: ${fillObj.side} ${fillObj.quantity} ${fillObj.symbol} @ ₹${(fillObj.average_fill_price || fillObj.execution_price || activePrice).toFixed(2)}`);
       if (onOrderPlaced) onOrderPlaced(order);
     } catch (err) {
       setSubmitError(err.message || 'Failed to place order.');

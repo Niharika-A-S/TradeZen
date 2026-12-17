@@ -297,6 +297,27 @@ class MarketClock:
             return self._current_time
         return datetime.now()
 
+    @current_time.setter
+    def current_time(self, val: Optional[datetime]) -> None:
+        if val is not None:
+            self.set_time(val)
+        else:
+            self._current_time = None
+
+    @property
+    def replay_date(self) -> Optional[date]:
+        """Returns active replay date in REPLAY mode."""
+        return self._replay_date
+
+    @replay_date.setter
+    def replay_date(self, val: Optional[Union[date, str]]) -> None:
+        if isinstance(val, str):
+            self._replay_date = datetime.strptime(val.strip()[:10], "%Y-%m-%d").date()
+        else:
+            self._replay_date = val
+        if self._replay_date and self._current_time:
+            self._current_time = datetime.combine(self._replay_date, self._current_time.time())
+
     @property
     def is_market_open(self) -> bool:
         """Checks whether market is open: IST hours/holidays in LIVE mode, simulated hours in REPLAY."""

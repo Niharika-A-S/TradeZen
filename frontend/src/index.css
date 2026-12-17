@@ -33,6 +33,23 @@
   --chart-line-secondary: #93C5FD;
 }
 
+:root.light,
+html.light {
+  color-scheme: light;
+  --bg-primary: #F8FAFC;
+  --bg-secondary: #FFFFFF;
+  --bg-tertiary: #F1F5F9;
+  --text-primary: #0F172A;
+  --text-secondary: #334155;
+  --text-tertiary: #64748B;
+  --border-default: #E2E8F0;
+  --border-strong: #CBD5E1;
+  --gain: #059669;
+  --gain-dark: #047857;
+  --loss: #DC2626;
+  --loss-dark: #B91C1C;
+}
+
 code, kbd, samp, pre {
   font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 }

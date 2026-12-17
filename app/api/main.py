@@ -3,7 +3,8 @@ from contextlib import asynccontextmanager
 from datetime import datetime
 import logging
 from typing import Optional, List, Dict, Any
-from fastapi import FastAPI, Depends, HTTPException, Query, status
+from fastapi import FastAPI, Depends, HTTPException, Query, status, Request
+from fastapi.security import HTTPAuthorizationCredentials
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 from sqlalchemy import text
@@ -36,6 +37,7 @@ from app.auth import (
     create_access_token,
     get_current_user,
     require_user,
+    security,
 )
 from app.broker.paper_broker import PaperBroker
 from app.live import install, price_or_http_error
@@ -57,7 +59,30 @@ paper_broker = PaperBroker(clock=market_clock)
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Application lifespan manager to start and stop background services cleanly."""
-    yield
+    import asyncio
+    settlement_task = None
+    try:
+        from app.broker.migration import run_migrations
+        run_migrations()
+    except Exception as e:
+        logger.warning("Auto-migration check failed: %s", e)
+
+    try:
+        from app.options.settlement import settle_expired_options, run_settlement_background_loop
+        await asyncio.to_thread(settle_expired_options)
+        settlement_task = asyncio.create_task(run_settlement_background_loop(60.0))
+    except Exception as e:
+        logger.warning("Option expiry settlement startup failed: %s", e)
+
+    try:
+        yield
+    finally:
+        if settlement_task is not None:
+            settlement_task.cancel()
+            try:
+                await settlement_task
+            except asyncio.CancelledError:
+                pass
 
 
 app = FastAPI(
@@ -139,9 +164,40 @@ def health(db: Session = Depends(get_db)):
     }
 
 
+def _sync_user_clock(user_id: Optional[int], db: Session) -> None:
+    """Restores persisted user ReplaySession onto market_clock if a session row exists (post-restart safety)."""
+    if not user_id:
+        return
+    try:
+        from app.models.paper import ReplaySession
+        rep = db.query(ReplaySession).filter_by(user_id=user_id).first()
+        if not rep:
+            return
+        if rep.mode == "REPLAY" and rep.replay_date:
+            if market_clock._replay_date != rep.replay_date or market_clock.mode != ClockMode.REPLAY:
+                market_clock.set_mode(mode=rep.mode, replay_date=rep.replay_date)
+            if rep.current_time and market_clock._current_time != rep.current_time:
+                market_clock.set_time(rep.current_time)
+        elif rep.mode == "LIVE":
+            if market_clock.mode != ClockMode.LIVE:
+                market_clock.set_mode(mode="LIVE")
+    except Exception as exc:
+        logger.debug("Clock sync skipped for user %s: %s", user_id, exc)
+
+
 @app.get("/clock", response_model=ClockStatusResponse, tags=["Clock"])
-def get_clock_status():
-    """Returns current state of the MarketClock."""
+def get_clock_status(
+    request: Request = None,
+    credentials: Optional[HTTPAuthorizationCredentials] = Depends(security),
+    db: Session = Depends(get_db)
+):
+    """Returns current state of the MarketClock, restoring persisted user replay session if available."""
+    curr_user = get_current_user(request=request, credentials=credentials, db=db)
+    if curr_user:
+        from app.broker.pnl import get_or_create_replay_session
+        get_or_create_replay_session(curr_user.id, db, clock=market_clock)
+        _sync_user_clock(curr_user.id, db)
+
     ct = market_clock.current_time
     return ClockStatusResponse(
         mode=market_clock.mode.value,
@@ -152,19 +208,41 @@ def get_clock_status():
 
 
 @app.post("/clock/mode", response_model=ClockStatusResponse, tags=["Clock"])
-def switch_clock_mode(req: SwitchClockModeRequest):
-    """Switches clock mode between LIVE and REPLAY."""
+def switch_clock_mode(
+    req: SwitchClockModeRequest,
+    request: Request = None,
+    credentials: Optional[HTTPAuthorizationCredentials] = Depends(security),
+    db: Session = Depends(get_db)
+):
+    """Switches clock mode between LIVE and REPLAY and persists replay session state."""
     market_clock.set_mode(
         mode=req.mode,
         replay_date=req.replay_date,
         start_time=req.start_time,
         end_time=req.end_time
     )
-    return get_clock_status()
+    curr_user = get_current_user(request=request, credentials=credentials, db=db)
+    if curr_user:
+        from app.broker.pnl import update_replay_session
+        from datetime import date
+        r_date = datetime.strptime(req.replay_date.strip()[:10], "%Y-%m-%d").date() if req.replay_date else None
+        update_replay_session(
+            curr_user.id,
+            db,
+            mode=req.mode.value,
+            replay_date=r_date,
+            current_time=market_clock.current_time
+        )
+    return get_clock_status(request=request, credentials=credentials, db=db)
 
 
 @app.post("/clock/tick", response_model=ClockStatusResponse, tags=["Clock"])
-def tick_clock(req: ClockTickRequest = ClockTickRequest(), db: Session = Depends(get_db)):
+def tick_clock(
+    req: ClockTickRequest = ClockTickRequest(),
+    request: Request = None,
+    credentials: Optional[HTTPAuthorizationCredentials] = Depends(security),
+    db: Session = Depends(get_db)
+):
     """Advances clock in REPLAY mode by specified minutes, processing pending orders and intraday square-offs."""
     if market_clock.mode != ClockMode.REPLAY:
         raise HTTPException(
@@ -172,10 +250,18 @@ def tick_clock(req: ClockTickRequest = ClockTickRequest(), db: Session = Depends
             detail="Cannot tick clock in LIVE mode. Switch to REPLAY mode first."
         )
     market_clock.tick(minutes=req.minutes)
+    curr_user = get_current_user(request=request, credentials=credentials, db=db)
+    if curr_user:
+        from app.broker.pnl import update_replay_session
+        update_replay_session(
+            curr_user.id,
+            db,
+            current_time=market_clock.current_time
+        )
     # Check limit orders and intraday auto-square-offs
     paper_broker.process_pending_orders(db)
     paper_broker.auto_square_off_intraday(db=db)
-    return get_clock_status()
+    return get_clock_status(request=request, credentials=credentials, db=db)
 
 
 @app.get("/price", response_model=PriceResponse, tags=["Market Data"])
@@ -352,6 +438,7 @@ def login(req: LoginRequest, db: Session = Depends(get_db)):
 @app.get("/auth/me", tags=["Authentication"])
 def get_me(user: User = Depends(require_user), db: Session = Depends(get_db)):
     """Returns the authenticated user's profile, trading rules, and account summary."""
+    _sync_user_clock(user.id, db)
     account = paper_broker.get_account_summary(user.id, db)
     profile = db.query(UserProfile).filter_by(user_id=user.id).first()
     return {
@@ -361,16 +448,35 @@ def get_me(user: User = Depends(require_user), db: Session = Depends(get_db)):
     }
 
 
+@app.post("/auth/refresh", tags=["Authentication"])
+def refresh_auth_token(user: User = Depends(require_user)):
+    """Issues a fresh JWT access token for an authenticated user without resetting any state."""
+    token = create_access_token({"sub": str(user.id), "username": user.username})
+    return {
+        "access_token": token,
+        "token_type": "bearer",
+        "user": user.to_dict(),
+    }
+
+
+@app.post("/auth/logout", tags=["Authentication"])
+def logout_auth():
+    """Ends client auth session only; financial data remains persisted in PostgreSQL."""
+    return {"ok": True}
+
+
 # ---------------------------------------------------------
 # Step 2: Paper-Trading Engine Endpoints
 # ---------------------------------------------------------
 
 class OrderCreateRequest(BaseModel):
     user_id: int = Field(default=settings.DEFAULT_USER_ID, description="User ID")
-    symbol: str = Field(..., description="Stock symbol, e.g. INFY")
+    symbol: Optional[str] = Field(None, description="Stock symbol, e.g. INFY (or optional for options with instrument_key)")
+    instrument_key: Optional[str] = Field(None, description="Instrument key, e.g. NSE_FO|144261 for options")
+    lots: Optional[int] = Field(None, gt=0, description="Number of lots for option orders")
     side: OrderSide = Field(..., description="BUY or SELL")
     order_type: OrderType = Field(default=OrderType.MARKET, description="MARKET or LIMIT")
-    quantity: int = Field(..., gt=0, description="Quantity of shares")
+    quantity: Optional[int] = Field(None, gt=0, description="Quantity of shares (computed as lots * lot_size for options)")
     price: Optional[float] = Field(None, description="Limit price (required for LIMIT orders)")
     product_type: ProductType = Field(default=ProductType.MIS, description="MIS (Intraday) or CNC (Delivery)")
     stop_loss: Optional[float] = Field(None, description="Optional stop-loss price")
@@ -378,13 +484,19 @@ class OrderCreateRequest(BaseModel):
 
 
 @app.post("/paper/orders", tags=["Paper Trading"], status_code=status.HTTP_201_CREATED)
-def place_paper_order(req: OrderCreateRequest, db: Session = Depends(get_db)):
-    """Places a new paper order (MARKET or LIMIT).
+def place_paper_order(
+    req: OrderCreateRequest,
+    request: Request = None,
+    credentials: Optional[HTTPAuthorizationCredentials] = Depends(security),
+    db: Session = Depends(get_db)
+):
+    """Places a new paper order (equity or option, MARKET or LIMIT).
     
     - Rejects orders that exceed cash (BUY)
-    - Rejects orders that sell more than owned (SELL - no short selling)
-    - Applies 0.05% slippage in adverse direction on MARKET orders
+    - Rejects orders that sell more than owned / sell to open on options (SELL)
+    - BUY options fill at ask (when > 0), SELL options at bid (when > 0), else LTP with slippage setting
     - Deducts flat Rs 20 charges per executed order
+    - Returns the fill, updated position in canonical shape, realized P&L of THIS order, and updated totals.
     """
     if req.order_type == OrderType.LIMIT and (req.price is None or req.price <= 0):
         raise HTTPException(
@@ -392,18 +504,30 @@ def place_paper_order(req: OrderCreateRequest, db: Session = Depends(get_db)):
             detail="Limit orders require a valid price > 0."
         )
 
-    order = paper_broker.place_order(
-        user_id=req.user_id,
-        symbol=req.symbol,
-        side=req.side.value,
-        order_type=req.order_type.value,
-        quantity=req.quantity,
-        price=req.price,
-        product_type=req.product_type.value,
-        stop_loss=req.stop_loss,
-        apply_slippage=req.apply_slippage,
-        db=db
-    )
+    curr_user = get_current_user(request=request, credentials=credentials, db=db)
+    effective_user_id = curr_user.id if curr_user else req.user_id
+    _sync_user_clock(effective_user_id, db)
+
+    try:
+        order = paper_broker.place_order(
+            user_id=effective_user_id,
+            symbol=req.symbol,
+            side=req.side.value,
+            order_type=req.order_type.value,
+            quantity=req.quantity,
+            price=req.price,
+            product_type=req.product_type.value,
+            stop_loss=req.stop_loss,
+            apply_slippage=req.apply_slippage,
+            instrument_key=req.instrument_key,
+            lots=req.lots,
+            db=db
+        )
+    except ValueError as ve:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(ve)
+        )
 
     if order.status == OrderStatus.REJECTED.value:
         raise HTTPException(
@@ -411,33 +535,137 @@ def place_paper_order(req: OrderCreateRequest, db: Session = Depends(get_db)):
             detail=f"Order rejected: {order.rejection_reason}"
         )
 
-    return order.to_dict()
+    from app.broker.pnl import get_full_pnl, resolve_ltp_and_status
+    from app.models.paper import Position as PaperPosition
+
+    pnl_data = get_full_pnl(effective_user_id, db, clock=market_clock)
+    order_dict = order.to_dict()
+    updated_pos = getattr(order, "updated_position", None)
+    if updated_pos is None:
+        existing_pos = (
+            db.query(PaperPosition)
+            .filter_by(
+                user_id=effective_user_id,
+                symbol=req.symbol.strip().upper(),
+                product_type=req.product_type.value,
+            )
+            .first()
+        )
+        if existing_pos is not None:
+            updated_pos = paper_broker.build_position_dict(existing_pos, db)
+        else:
+            mode = market_clock.mode.value if market_clock else "REPLAY"
+            ltp, price_status = resolve_ltp_and_status(req.symbol, mode, market_clock, db)
+            ltp_rounded = round(ltp, 2) if ltp is not None else None
+            updated_pos = {
+                "position_id": None,
+                "user_id": effective_user_id,
+                "symbol": req.symbol.strip().upper(),
+                "product_type": req.product_type.value,
+                "qty": 0,
+                "quantity": 0,
+                "avg_price": 0.0,
+                "average_price": 0.0,
+                "current_price": ltp_rounded,
+                "ltp": ltp_rounded,
+                "price_status": price_status,
+                "running_pnl": 0.0 if ltp_rounded is not None else None,
+                "unrealized_pnl": 0.0 if ltp_rounded is not None else None,
+                "running_pnl_pct": 0.0 if ltp_rounded is not None else None,
+                "realized_today": 0.0,
+                "realized_pnl": 0.0,
+                "charges": 0.0,
+                "net": 0.0,
+                "updated_at": None,
+            }
+
+    order_realized = getattr(order, "this_order_realized_pnl", 0.0)
+    order_net_realized = getattr(order, "this_order_net_realized_pnl", 0.0)
+    created_trade = getattr(order, "created_trade", None)
+
+    return {
+        **order_dict,
+        "order": order_dict,
+        "trade": created_trade,
+        "position": updated_pos,
+        "realized_pnl": order_realized,
+        "net_realized_pnl": order_net_realized,
+        "totals": pnl_data["totals"],
+        "account": pnl_data["account"],
+    }
+
+
+@app.get("/paper/pnl", tags=["Paper Trading"])
+def get_paper_pnl(
+    request: Request = None,
+    credentials: Optional[HTTPAuthorizationCredentials] = Depends(security),
+    user_id: Optional[int] = Query(None, description="Optional user ID fallback if not using token"),
+    db: Session = Depends(get_db)
+):
+    """Retrieves Single Source of Truth P&L: account, totals, and per_symbol metrics."""
+    curr_user = get_current_user(request=request, credentials=credentials, db=db)
+    uid = curr_user.id if curr_user else (user_id or settings.DEFAULT_USER_ID)
+    _sync_user_clock(uid, db)
+    from app.broker.pnl import get_full_pnl
+    return get_full_pnl(uid, db, clock=market_clock)
 
 
 @app.get("/paper/account", tags=["Paper Trading"])
-def get_paper_account(user_id: int = Query(settings.DEFAULT_USER_ID), db: Session = Depends(get_db)):
-    """Retrieves account summary: cash balance, portfolio value, realized P&L, and unrealized P&L."""
-    return paper_broker.get_account_summary(user_id, db=db)
+def get_paper_account(
+    request: Request = None,
+    credentials: Optional[HTTPAuthorizationCredentials] = Depends(security),
+    user_id: Optional[int] = Query(None, description="Optional user ID fallback"),
+    db: Session = Depends(get_db)
+):
+    """Retrieves account summary: cash balance, portfolio value, realized P&L, running P&L, and day P&L."""
+    curr_user = get_current_user(request=request, credentials=credentials, db=db)
+    uid = curr_user.id if curr_user else (user_id or settings.DEFAULT_USER_ID)
+    _sync_user_clock(uid, db)
+    return paper_broker.get_account_summary(uid, db=db)
 
 
 @app.get("/paper/positions", tags=["Paper Trading"])
 def get_paper_positions(
-    user_id: int = Query(settings.DEFAULT_USER_ID),
+    request: Request = None,
+    credentials: Optional[HTTPAuthorizationCredentials] = Depends(security),
+    user_id: Optional[int] = Query(None, description="Optional user ID fallback"),
     open_only: bool = Query(True, description="Filter for only open positions (quantity > 0)"),
     db: Session = Depends(get_db)
 ):
-    """Retrieves positions with weighted average entry prices, live market prices, and unrealized P&L."""
-    return paper_broker.get_positions(user_id, open_only=open_only, db=db)
+    """Retrieves positions with weighted average entry prices, live market prices, running P&L, and day P&L."""
+    curr_user = get_current_user(request=request, credentials=credentials, db=db)
+    uid = curr_user.id if curr_user else (user_id or settings.DEFAULT_USER_ID)
+    _sync_user_clock(uid, db)
+    return paper_broker.get_positions(uid, open_only=open_only, db=db)
 
 
 @app.get("/paper/trades", tags=["Paper Trading"])
 def get_paper_trades(
-    user_id: int = Query(settings.DEFAULT_USER_ID),
+    request: Request = None,
+    credentials: Optional[HTTPAuthorizationCredentials] = Depends(security),
+    user_id: Optional[int] = Query(None, description="Optional user ID fallback"),
     symbol: Optional[str] = Query(None, description="Optional symbol filter"),
+    session_only: bool = Query(True, description="Filter for trades executed in current session"),
     db: Session = Depends(get_db)
 ):
-    """Retrieves trade execution history."""
-    return paper_broker.get_trades(user_id, symbol=symbol, db=db)
+    """Retrieves trade execution history for the current trading session (or full history)."""
+    curr_user = get_current_user(request=request, credentials=credentials, db=db)
+    uid = curr_user.id if curr_user else (user_id or settings.DEFAULT_USER_ID)
+    _sync_user_clock(uid, db)
+    return paper_broker.get_trades(uid, symbol=symbol, session_only=session_only, db=db)
+
+
+@app.post("/paper/reset", tags=["Paper Trading"])
+def reset_paper_account_endpoint(
+    request: Request = None,
+    credentials: Optional[HTTPAuthorizationCredentials] = Depends(security),
+    user_id: Optional[int] = Query(None),
+    db: Session = Depends(get_db)
+):
+    """Explicitly resets paper account cash to initial 10L, clearing positions, trades, and orders."""
+    curr_user = get_current_user(request=request, credentials=credentials, db=db)
+    uid = curr_user.id if curr_user else (user_id or settings.DEFAULT_USER_ID)
+    return paper_broker.reset_account(uid, db=db)
 
 
 @app.delete("/paper/orders/{order_id}", tags=["Paper Trading"])
@@ -485,13 +713,34 @@ from app.models.paper import Account
 def pre_trade_order_check(req: OrderCreateRequest, db: Session = Depends(get_db)):
     """Pre-trade check endpoint: Returns warnings if the proposed order breaks user rules.
     
-    The user can review warnings to cancel or proceed to place the order.
+    For options, risk per trade = premium paid (maximum loss) as a percentage of capital;
+    stop-loss on premium is optional unless user's rule requires it.
     """
-    sym = req.symbol.strip().upper()
-    try:
-        cur_price = req.price if req.price and req.price > 0 else paper_broker.get_current_market_price(sym, db)
-    except Exception as e:
-        cur_price = req.price or 1000.0
+    is_option = bool(req.instrument_key and req.instrument_key.strip().startswith("NSE_FO|"))
+    sym = (req.symbol or "").strip().upper()
+    eff_qty = int(req.quantity or 0)
+    cur_price = float(req.price or 0.0) if req.price else 0.0
+
+    if is_option:
+        from app.options.service import options_service
+        contract = options_service.get_contract(req.instrument_key.strip())
+        if contract:
+            sym = contract.get("display_name") or sym or req.instrument_key
+            lot_sz = int(contract.get("lot_size") or 1)
+            if req.lots:
+                eff_qty = int(req.lots) * lot_sz
+            if cur_price <= 0:
+                q = options_service.get_leg_quote_from_chain_or_ltp(
+                    req.instrument_key.strip(),
+                    expiry_hint=contract.get("expiry"),
+                )
+                cur_price = float(q.get("ask_price") or q.get("ltp") or 0.0)
+    else:
+        if cur_price <= 0 and sym:
+            try:
+                cur_price = paper_broker.get_current_market_price(sym, db)
+            except Exception:
+                cur_price = req.price or 1000.0
 
     profile = db.query(UserProfile).filter_by(user_id=req.user_id).first()
     account = db.query(Account).filter_by(user_id=req.user_id).first()
@@ -500,7 +749,7 @@ def pre_trade_order_check(req: OrderCreateRequest, db: Session = Depends(get_db)
         user_id=req.user_id,
         symbol=sym,
         side=req.side.value,
-        quantity=req.quantity,
+        quantity=max(1, eff_qty),
         entry_price=cur_price,
         stop_loss=req.stop_loss,
         user_profile=profile,
@@ -508,6 +757,27 @@ def pre_trade_order_check(req: OrderCreateRequest, db: Session = Depends(get_db)
         db=db,
         clock=market_clock
     )
+
+    if is_option and req.side == OrderSide.BUY and profile and profile.rules_json and cur_price > 0:
+        max_risk_pct = profile.rules_json.get("max_risk_per_trade_pct")
+        capital = (account.initial_cash if (account and account.initial_cash) else (account.cash_balance if account else 10_00_000.0))
+        if max_risk_pct is not None and capital > 0:
+            opt_risk_inr = cur_price * max(1, eff_qty)
+            opt_risk_pct = (opt_risk_inr / capital) * 100.0
+            max_allowed_risk = capital * (max_risk_pct / 100.0)
+            if opt_risk_pct > max_risk_pct and not any(w.get("rule") == "max_risk_per_trade_pct" for w in warnings):
+                warnings.append({
+                    "rule": "max_risk_per_trade_pct",
+                    "severity": "WARNING",
+                    "message": (
+                        f"Option premium (max loss) is Rs {opt_risk_inr:,.2f} ({opt_risk_pct:.2f}% of capital), "
+                        f"exceeding your rule limit of {max_risk_pct:.2f}% (Rs {max_allowed_risk:,.2f})."
+                    ),
+                    "risk_inr": round(opt_risk_inr, 2),
+                    "risk_pct": round(opt_risk_pct, 2),
+                    "max_allowed_risk": round(max_allowed_risk, 2),
+                })
+
     return {
         "symbol": sym,
         "has_warnings": len(warnings) > 0,
@@ -654,3 +924,14 @@ try:
     logger.info("TradeZen Scenarios API mounted successfully.")
 except Exception as _sc_err:
     logger.warning("Could not mount scenarios router: %s", _sc_err)
+
+
+# ---------------------------------------------------------------------------
+# Mount Reliance Options Module
+# ---------------------------------------------------------------------------
+try:
+    from app.options.router import router as options_router
+    app.include_router(options_router)
+    logger.info("TradeZen Reliance Options API mounted successfully.")
+except Exception as _opt_err:
+    logger.warning("Could not mount options router: %s", _opt_err)
