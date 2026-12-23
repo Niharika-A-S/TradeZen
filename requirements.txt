@@ -17,3 +17,5 @@ xgboost==3.4.1
 scikit-learn==1.9.1
 shap==0.52.0
 joblib==1.6.0
+PyJWT>=2.8.0
+google-genai>=1.0.0
