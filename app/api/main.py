@@ -95,15 +95,24 @@ app = FastAPI(
 # Wire in app.live: installs /live routes and feeds lifecycle into FastAPI app
 live_service = install(app, engine)
 
-# Enable CORS for local browser frontend origins
+# Enable CORS for local browser frontend origins + any deployed origins in ALLOWED_ORIGINS
+_default_origins = [
+    "http://localhost:5173",
+    "http://127.0.0.1:5173",
+    "http://localhost:3000",
+    "http://127.0.0.1:3000",
+]
+_env_origins = settings.ALLOWED_ORIGINS
+if isinstance(_env_origins, str):
+    _extra_origins = [o.strip() for o in _env_origins.split(",") if o.strip() and o.strip() != "*"]
+elif isinstance(_env_origins, list):
+    _extra_origins = [str(o).strip() for o in _env_origins if str(o).strip() and str(o).strip() != "*"]
+else:
+    _extra_origins = []
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[
-        "http://localhost:5173",
-        "http://127.0.0.1:5173",
-        "http://localhost:3000",
-        "http://127.0.0.1:3000",
-    ],
+    allow_origins=list(dict.fromkeys(_default_origins + _extra_origins)),
     allow_origin_regex=r"^https?://(localhost|127\.0\.0\.1)(:\d+)?$",
     allow_credentials=True,
     allow_methods=["*"],
